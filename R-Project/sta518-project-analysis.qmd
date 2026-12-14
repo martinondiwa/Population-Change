@@ -1,0 +1,766 @@
+---
+title: "Growing, Shrinking, and Shifting"
+subtitle: "Population change, housing costs, sex composition, and voting across U.S. counties"
+author:
+  - name: "Martin Sure Ondiwa"
+  - name: "Lydia Castilhos"
+    affiliation: "Grand Valley State University"
+date: today
+format:
+  html:
+    theme: cosmo
+    toc: true
+    toc-location: left
+    number-sections: true
+    embed-resources: true
+    code-fold: true
+    code-summary: "Show code"
+execute:
+  echo: true
+  message: false
+  warning: false
+---
+
+# Introduction
+
+The United States has grown in population by 20 million in only ten years, but that growth has not been spread evenly. Many rural counties lost residents while suburbs and metropolitan areas in the Sun Belt (the region south of the 36°30′ North parallel) boomed. Changes in population shape local economies, housing markets, and, as has become increasingly clear in recent years, the political map. This analysis addresses four research questions:
+
+1. Which counties and states grew or shrank between the 2010-2014 and 2020-2024 census periods, and how is that change distributed geographically?
+2. Have rent and homeowner costs risen faster than household incomes, and is the gap larger in growing counties?
+3. How does the sex ratio vary across counties, and what explains extreme cases of high male population?
+4. What correlations can be found between a county's population growth and how its presidential voting results shifted from 2012 to 2024?
+
+# Data
+
+| Data set | What it contains | Key used to join |
+|---|---|---|
+| `census_data_county_2009-2024.csv` | American Community Survey (ACS) county estimates: population, median income, median rent, median homeowner costs, sex, poverty | `geoid`, `year` |
+| `countypres_2000-2024.csv` | County presidential election results by candidate (MIT Election Lab) | `county_fips` → `geoid`, `year` |
+| State lookup built from R's `state.name`, `state.abb`, `state.region` | State abbreviation and Census region | `state` |
+
+The Census values are 5-year ACS estimates. Following the course guidance, we treat each estimate as describing the year listed. We compare **2014 and 2024** because they are ten years apart and their 5-year windows do not overlap. There is no 2020 ACS release.
+
+# Data Dictionary
+
+The table lists the variables used in this report. Variables marked *Created* are calculated from the original columns.
+
+| Variable | Source | Type | Description |
+|---|---|---|---|
+| `geoid` | Census | character | 5-digit county ID (2-digit state code + 3-digit county code); used to join tables |
+| `county_state` | Census | character | County and state name, e.g., "Kent County, Michigan" |
+| `state`, `county` | Created | character | State and county names split from `county_state` with stringr |
+| `region` | Created | categorical | Census region of the state: Northeast, Midwest, South, or West |
+| `year` | Census, Elections | numeric | Year of the estimate or election |
+| `population` | Census | numeric | Estimated total county population (number of people) |
+| `median_income` | Census | numeric | Median household income (US dollars) |
+| `median_monthly_rent_cost` | Census | numeric | Median monthly rent paid by renters (US dollars) |
+| `median_monthly_home_cost` | Census | numeric | Median monthly housing cost for homeowners (US dollars) |
+| `prop_male` | Census | numeric | Proportion of the county population that is male |
+| `county_fips`, `party`, `candidatevotes` | Elections | numeric, character, numeric | County ID, candidate's party, and votes the candidate received |
+| `pop_change` | Created | numeric | Proportional change in population from 2014 to 2024 (0.05 = 5% growth) |
+| `pop_change_abs` | Created | numeric | Change in number of residents from 2014 to 2024 (people); used in the bubble map |
+| `income_change`, `rent_change` | Created | numeric | Proportional change in median income and median rent from 2014 to 2024 |
+| `growth_class` | Created | categorical | `pop_change` in four groups: Down more than 5%, Down 0-5%, Up 0-5%, Up 5% or more |
+| `pop_trend` | Created | categorical | Shrinking (`pop_change` < 0) or Growing; used in the permutation test |
+| `rent_gap` | Created | numeric | Rent growth minus income growth, 2014 to 2024 (percentage points) |
+| `r_margin` | Created | numeric | Republican margin: (R votes − D votes) / (R votes + D votes) |
+| `margin_shift` | Created | numeric | Change in `r_margin` from 2012 to 2024 (points); positive = shift toward Republicans |
+| `winner_2024` | Created | categorical | Party that won the county in 2024 (Democrat or Republican) |
+
+
+# Data Cleaning
+
+## Packages and plot settings
+
+```{r}
+#| label: setup
+
+# Load packages
+library(tidyverse)   
+library(scales) 
+library(flextable)   
+library(naniar)      
+library(sf)          
+library(tigris)      
+library(leaflet)    
+library(ggthemes)
+library(lubridate)
+
+# Save downloaded boundary files so they are only downloaded once
+options(tigris_use_cache = TRUE)
+
+# Setting the theme for the plots
+theme_set(
+  theme_bw(base_size = 13) +
+    theme(
+      text = element_text(face = "bold"),
+      legend.position = "bottom"
+    )
+)
+```
+
+## Importing the data
+
+```{r}
+#| label: import
+
+# County-level ACS data
+census_raw <- read_csv(
+  "https://raw.githubusercontent.com/dilernia/STA418-518/main/Data/census_data_county_2009-2024.csv"
+)
+
+# County-level presidential election returns
+elections_raw <- read_csv(
+  "https://raw.githubusercontent.com/dilernia/STA418-518/main/Data/countypres_2000-2024.csv"
+)
+```
+
+## String Manipulation
+
+### Cleaning the Census data
+
+The `county_state` column holds text such as `"Kent County, Michigan"`. We use `str_remove()` to split it into a county and a state, then join a state lookup table to add each state's abbreviation and Census region.
+
+```{r}
+#| label: clean-census
+
+# State lookup table (Washington, D.C. added by hand)
+state_lookup <- tibble(
+  state    = state.name,
+  state_po = state.abb,
+  region   = as.character(state.region)
+) |>
+  add_row(state = "District of Columbia", state_po = "DC", region = "South") |>
+  mutate(
+    # R calls the Midwest "North Central"; use the common name
+    region = if_else(region == "North Central", "Midwest", region),
+    region = fct_relevel(region, "Northeast", "Midwest", "South", "West")
+  )
+
+census <- census_raw |>
+  mutate(
+    # Everything after ", " is the state; everything from "," on is removed for the county
+    state  = str_remove(county_state, ".*, "),
+    county = str_remove(county_state, ",.*")
+  ) |>
+  # Join on state name; the inner join drops Puerto Rico (not in the lookup)
+  inner_join(state_lookup, by = "state")
+
+# Check the new columns on a few rows
+census |>
+  select(county_state, county, state, state_po, region) |>
+  slice_head(n = 3)
+```
+
+### Cleaning the election data
+The election file has one row per candidate. In 2024, some counties also report votes by voting method (absentee, election day, etc.) as well as a `TOTAL` row. To avoid counting votes twice, we keep the `TOTAL` rows when a county has them and otherwise add up all its rows.
+
+We also fix two text problems:
+
+* `county_fips` was stored as a number, so leading zeros were lost (e.g., `1001` instead of `"01001"`). `str_pad()` adds them back so it matches `geoid`.
+* Party names are in all capitals (`"DEMOCRAT"`). `str_to_title()` turns them into readable labels (`"Democrat"`).
+
+We then calculate the **Republican margin**, using only the two major parties:
+
+$$\text{R margin} = \frac{\text{Republican votes} - \text{Democratic votes}}{\text{Republican votes} + \text{Democratic votes}}$$
+
+A value of +0.20 means the Republican won by 20 points; −0.20 means the Democrat won by 20 points.
+
+```{r}
+#| label: clean-elections
+
+elections <- elections_raw |>
+  filter(year %in% c(2012, 2024), !is.na(county_fips)) |>
+  mutate(
+    geoid = str_pad(county_fips, width = 5, side = "left", pad = "0"),
+    party = str_to_title(party)
+  ) |>
+  group_by(geoid, year) |>
+  # Keep TOTAL rows if the county has them; otherwise keep all of its rows
+  filter(mode == "TOTAL" | !any(mode == "TOTAL", na.rm = TRUE)) |>
+  summarize(
+    dem_votes = sum(candidatevotes[party == "Democrat"], na.rm = TRUE),
+    rep_votes = sum(candidatevotes[party == "Republican"], na.rm = TRUE)
+  ) |>
+  ungroup() |>
+  filter(dem_votes + rep_votes > 0) |>
+  mutate(r_margin = (rep_votes - dem_votes) / (rep_votes + dem_votes))
+```
+
+## Merging Data Sets
+
+### Building the 2014 to 2024 change table (joins)
+
+We make one table for 2014 and one for 2024, then join them by `geoid` so each county has one row with both years side by side. Connecticut drops out at this step: in 2022 the Census replaced its counties with planning regions, so its 2014 and 2024 IDs do not match.
+
+```{r}
+#| label: change-table
+
+# 2014 values
+census_2014 <- census |>
+  filter(year == 2014) |>
+  select(geoid,
+         pop_2014    = population,
+         income_2014 = median_income,
+         rent_2014   = median_monthly_rent_cost)
+
+# 2024 values plus descriptive columns
+census_2024 <- census |>
+  filter(year == 2024) |>
+  select(geoid, county_state, county, state, region, prop_male,
+         pop_2024    = population,
+         income_2024 = median_income,
+         rent_2024   = median_monthly_rent_cost)
+
+# Join the two years and calculate percent changes
+change <- census_2014 |>
+  inner_join(census_2024, by = "geoid") |>
+  mutate(
+    pop_change    = pop_2024 / pop_2014 - 1,
+    income_change = income_2024 / income_2014 - 1,
+    rent_change   = rent_2024 / rent_2014 - 1,
+    # Positive gap = rent grew faster than income (in percentage points)
+    rent_gap      = 100 * (rent_change - income_change),
+    # Two simple groups, used for the permutation test
+    pop_trend     = if_else(pop_change < 0, "Shrinking", "Growing"),
+    pop_trend     = fct_relevel(pop_trend, "Shrinking", "Growing"),
+    # Four growth classes, in natural order
+    growth_class  = case_when(
+      pop_change < -0.05 ~ "Down more than 5%",
+      pop_change < 0     ~ "Down 0-5%",
+      pop_change < 0.05  ~ "Up 0-5%",
+      TRUE               ~ "Up 5% or more"
+    ),
+    growth_class  = fct_relevel(growth_class, "Down more than 5%",
+                                "Down 0-5%", "Up 0-5%", "Up 5% or more")
+  )
+
+n_counties   <- nrow(change)
+share_shrank <- mean(change$pop_change < 0)
+```
+
+## Date Time Functions
+
+The data only record the year of each estimate, so we use lubridate to turn years into real dates. `make_date()` creates a date from a year, and `interval()` with `time_length()` measures how many years lie between the 2014 and 2024 estimates. We use this to convert 10-year changes into annual growth rates (@tbl-region) and to plot real dates on the x-axis of the income and housing-cost chart.
+
+```{r}
+#| label: date-time
+
+# Years between the 2014 and 2024 estimates 
+years_between <- time_length(interval(make_date(2014), make_date(2024)), unit = "years")
+years_between
+```
+
+# Exploratory Data Analysis
+
+## Missing Data
+
+```{r}
+#| label: missing
+
+# Lollipop chart of the percent missing for each variable (naniar)
+gg_miss_var(census_raw, show_pct = TRUE) +
+  labs(title = "Very few values are missing",
+       y = "Percent missing (%)",
+       caption = "Source: U.S. Census Bureau, American Community Survey 5-year estimates")
+```
+
+Missing values are rare (well under 1% for every variable), so we simply drop them within each analysis instead of imputing. The only variables with missing values are median income, median rent, median homeowner costs, and poverty, and they occur mostly in very small counties (for example, Loving County, Texas and Kalawao County, Hawaii), more often in recent years. Because so few counties are affected, dropping them has almost no effect on the medians, means, and plots in this report, although the smallest counties are slightly under-represented in the rent and income results.
+
+
+## Tables of Summary Statistics
+
+@tbl-region summarizes county population change by Census region, and @tbl-rent compares income and rent growth across population growth classes.
+
+```{r}
+#| label: tbl-region
+#| tbl-cap: "County population change from 2014 to 2024 by Census region"
+
+change |>
+  group_by(Region = region) |>
+  summarize(
+    Counties              = n(),
+    `Median change`       = median(pop_change),
+    `Mean change`         = mean(pop_change),
+    `SD of change`        = sd(pop_change),
+    # Annual rate using the years between estimates (lubridate)
+    `Median annual change` = (1 + median(pop_change))^(1 / years_between) - 1,
+    `% of counties shrinking` = mean(pop_change < 0)
+  ) |>
+  mutate(across(`Median change`:`% of counties shrinking`, \(x) percent(x, accuracy = 0.1))) |>
+  flextable() |>
+  theme_vanilla() |>
+  autofit()
+```
+
+```{r}
+#| label: tbl-rent
+#| tbl-cap: "Income and rent growth from 2014 to 2024 by population growth class"
+
+change |>
+  filter(!is.na(rent_gap)) |>
+  group_by(`Population change` = growth_class) |>
+  summarize(
+    Counties                  = n(),
+    `Median income growth`    = percent(median(income_change), accuracy = 0.1),
+    `Median rent growth`      = percent(median(rent_change), accuracy = 0.1),
+    `Mean gap (pp)`           = round(mean(rent_gap), 1),
+    `SD of gap (pp)`          = round(sd(rent_gap), 1)
+  ) |>
+  flextable() |>
+  theme_vanilla() |>
+  autofit()
+
+overall_outpaced <- mean(change$rent_gap > 0, na.rm = TRUE)
+```
+
+## Data Visualizations
+
+### Q1: Which counties and states grew or shrank?
+
+#### Map of county population change
+
+The map below joins the county change table to county boundaries from the Census Bureau (using the `tigris` package), following the class maps activity.
+
+```{r}
+#| label: county-map
+#| fig-height: 6
+
+# County and state boundaries from the Census Bureau
+county_shape <- counties(cb = TRUE, resolution = "20m", year = 2024, progress_bar = FALSE)
+state_shape  <- states(cb = TRUE, resolution = "20m", year = 2024, progress_bar = FALSE)
+
+# Join the change table to the county boundaries (drop Puerto Rico)
+county_map_data <- county_shape |>
+  filter(STATEFP != "72") |>
+  left_join(change, by = c("GEOID" = "geoid")) |>
+  mutate(growth_class = fct_na_value_to_level(growth_class, level = "No data")) |>
+  shift_geometry()   # move Alaska and Hawaii below the lower 48 states
+
+# State outlines drawn on top
+state_borders <- state_shape |>
+  filter(STATEFP != "72") |>
+  shift_geometry()
+
+ggplot() +
+  geom_sf(data = county_map_data, aes(fill = growth_class), color = NA) +
+  geom_sf(data = state_borders, fill = NA, color = "white", linewidth = 0.3) +
+  scale_fill_manual(values = c("Down more than 5%" = "darkorchid4",
+                               "Down 0-5%"         = "darkorchid1",
+                               "Up 0-5%"           = "darkolivegreen1",
+                               "Up 5% or more"     = "darkolivegreen4",
+                               "No data"           = "gray")) +
+  labs(title = "County population change, 2014 to 2024", fill = NULL,
+       caption = "Source: U.S. Census Bureau, American Community Survey 5-year estimates") +
+  theme_void() +
+  theme(text = element_text(face = "bold"),
+        plot.title = element_text(hjust = 0.5),
+        legend.position = "bottom")
+```
+
+We can certainly see some geographic trends here. There are some visibly dramatic areas of decline in the Great Plains, surrounding much of the Mississippi River (particularly concentrated along the Southern regions), Appalachia, northern New England, and nearly the entire state of Illinois, along with a few other chunks of the Midwest. We can see strong areas of growth, on the other hand, through much of the Rocky Mountains, parts of Texas, Florida, the West Coast states, a band that goes through the eastern part of the Carolinas, the northern half of Georgia, and most of Tennessee, and, while it might not be obvious looking at just this map, if you were to compare it to a map showing major cities, you can definitely see a big boom in many metro areas.
+
+```{r}
+#| label: fig-bubble-map
+#| fig-height: 6
+
+# Number of counties to show on each side (gains and losses)
+n_movers <- 40
+
+# Points placed inside each county polygon, for a bubble map
+county_points <- county_map_data |>
+  mutate(pop_change_abs = pop_2024 - pop_2014) |>
+  filter(!is.na(pop_change_abs)) |>
+  st_point_on_surface()
+
+big_movers <- bind_rows(
+  county_points |> slice_max(pop_change_abs, n = n_movers),
+  county_points |> slice_min(pop_change_abs, n = n_movers)
+) |>
+  mutate(direction = if_else(pop_change_abs > 0, "Gain", "Loss"))
+
+ggplot() +
+  geom_sf(data = state_borders, fill = "gray95", color = "white") +
+  geom_sf(data = big_movers,
+          aes(size = abs(pop_change_abs), color = direction),
+          alpha = 0.6) +
+  scale_size_area(max_size = 10, labels = label_comma(), name = "People gained / lost") +
+  scale_color_manual(values = c(Gain = "darkolivegreen", Loss = "darkorchid"), name = NULL) +
+  labs(title = str_c(n_movers, " largest gains and losses in population"),
+       subtitle = "On a county-wide scale from 2014-2024",
+       caption = "Source: U.S. Census Bureau, American Community Survey 5-year estimates") +
+  theme_map(base_size = 12) +
+  theme(plot.title = element_text(face = "bold", size = 14),
+        legend.position = "right")
+
+top_gain <- big_movers |> st_drop_geometry() |> arrange(desc(pop_change_abs)) |> slice_head(n = 3)
+top_loss <- big_movers |> st_drop_geometry() |> arrange(pop_change_abs) |> slice_head(n = 3)
+```
+We can see some of the same trends that we saw in the previous map, but now on a more specific, concentrated scale. We see a lot of loss along the banks of the Mississippi, as well as in industrial titans of yesteryear such as Detroit and Pittsburgh. Similarly, large gains can be seen in modern centers of industry such as Silicon Valley and the Texas Triangle. However, Florida is a curious case, as natural disasters and civil unrest in Caribbean nations are likely driving its population growth via immigration.
+
+#### Population change by state
+
+```{r}
+#| label: state-lollipop
+#| fig-height: 10
+
+# Add up county populations within each state
+state_growth <- change |>
+  group_by(state) |>
+  summarize(state_change = sum(pop_2024) / sum(pop_2014) - 1) |>
+  mutate(
+    direction = if_else(state_change > 0, "Grew", "Shrank"),
+    state     = fct_reorder(state, state_change)
+  )
+
+ggplot(state_growth, aes(x = state_change, y = state, color = direction)) +
+  geom_segment(aes(x = 0, xend = state_change, yend = state), color = "darkolivegreen") +
+  geom_point(size = 3) +
+  geom_vline(xintercept = 0) +
+  scale_color_manual(values = c("Grew" = "darkolivegreen", "Shrank" = "darkorchid")) +
+  scale_x_continuous(labels = label_percent()) +
+  labs(
+    title = "Population change by state, 2014 to 2024",
+    x = "Change in population (%)", y = NULL, color = NULL,
+    caption = "Source: U.S. Census Bureau, American Community Survey 5-year estimates"
+  ) +
+  theme(axis.text.y = element_text(size = 9))
+
+top_state    <- state_growth |> slice_max(state_change, n = 1)
+bottom_state <- state_growth |> slice_min(state_change, n = 1)
+n_states_shrank <- sum(state_growth$state_change < 0)
+
+# Regions with the highest and lowest share of shrinking counties
+region_shrink <- change |>
+  group_by(region) |>
+  summarize(share = mean(pop_change < 0))
+region_most  <- region_shrink |> slice_max(share, n = 1)
+region_least <- region_shrink |> slice_min(share, n = 1)
+```
+
+When we group all the counties into states and count those populations, it becomes clear that almost every state grew in population. Idaho, Utah, and Florida had the most dramatic growth, while only Mississippi, Illinois, and West Virginia shrank. Comparing the previous map with the lollipop chart shows something that one might not consider when just considering county data or state data: a state's population can grow overall while most of its counties shrink, because much of that growth was concentrated in a few large metro areas.
+
+#### Interactive state map
+
+Hover over a state to see its population change. Use the + and − buttons to zoom.
+
+```{r}
+#| label: state-leaflet
+
+# Join state population change to the state boundaries
+state_map_data <- state_shape |>
+  inner_join(state_growth |> mutate(state = as.character(state)),
+             by = c("NAME" = "state")) |>
+  st_transform(4326)   # leaflet needs longitude/latitude coordinates
+
+# Hover labels
+labels <- str_glue("<strong>{state_map_data$NAME}</strong><br/>",
+                   "Change, 2014 to 2024: {round(100 * state_map_data$state_change, 1)}%") |>
+  map(htmltools::HTML)
+
+# Red = shrank, darker blue = grew more
+pal <- colorBin(palette = c("darkorchid1", "darkolivegreen1", "darkolivegreen2", "darkolivegreen3", "darkolivegreen4"),
+                domain = 100 * state_map_data$state_change,
+                bins = c(-5, 0, 5, 10, 15, 25))
+
+leaflet(state_map_data) |>
+  setView(lng = -96, lat = 37.8, zoom = 3.5) |>
+  addProviderTiles("OpenStreetMap.HOT") |>
+  addPolygons(
+    fillColor = ~pal(100 * state_change),
+    weight = 0.8,
+    color = "black",
+    fillOpacity = 0.9,
+    highlightOptions = highlightOptions(color = "#666"),
+    label = labels,
+    labelOptions = labelOptions(textsize = "15px")) |>
+  addLegend(pal = pal,
+            values = ~100 * state_change,
+            opacity = 0.9,
+            title = "Population change (%)<br>2014 to 2024",
+            position = "bottomright")
+```
+Again, population changes on a statewide scale show growth in all but three states, showing that there's a bit more nuance to population change data on a county level than a state one, but we can still see some recurring patterns, such as Illinois and West Virginia getting hit hard by population shrinkage on a statewide level, while Texas and Florida grew dramatically. Interestingly enough, California showed a lot of gain county-wide but grew by only 3.2% overall, the lightest of the greens. This is likely because California is already such a populous state that while changes on a county-wide basis may be dramatic, it ultimately doesn't affect much statewide.
+
+### Q2: Did housing costs rise faster than incomes?
+
+To compare income and rent on the same scale, each county's value is divided by its own 2009 value and multiplied by 100. So 100 equals the 2009 level and 150 means it was 50% higher than in 2009. The line shows the average (median) county each year.
+
+```{r}
+#| label: cost-trend
+#| fig-height: 5
+
+# Each county's 2009 values (the baseline)
+base_2009 <- census |>
+  filter(year == 2009) |>
+  select(geoid,
+         income_2009 = median_income,
+         rent_2009   = median_monthly_rent_cost,
+         home_2009   = median_monthly_home_cost)
+
+# Join the baseline to every year and take the median across counties
+cost_trend <- census |>
+  inner_join(base_2009, by = "geoid") |>
+  group_by(year) |>
+  summarize(
+    income = median(100 * median_income / income_2009, na.rm = TRUE),
+    rent   = median(100 * median_monthly_rent_cost / rent_2009, na.rm = TRUE),
+    home   = median(100 * median_monthly_home_cost / home_2009, na.rm = TRUE)
+  )
+
+ggplot(cost_trend |> mutate(date = make_date(year)), aes(x = date)) +
+  geom_hline(yintercept = 100, color = "gray60") +
+  geom_line(aes(y = income, color = "Household income"), linewidth = 1) +
+  geom_line(aes(y = rent,   color = "Rent"),             linewidth = 1) +
+  geom_line(aes(y = home,   color = "Homeowner costs"),  linewidth = 1) +
+  scale_color_manual(breaks = c("Rent", "Household income", "Homeowner costs"),
+                     values = c("Household income" = "#009E73",
+                                "Rent"             = "#D55E00",
+                                "Homeowner costs"  = "#0072B2")) +
+  scale_x_date(breaks = make_date(seq(2009, 2024, by = 3)), date_labels = "%Y") +
+  labs(
+    title = "Income and housing costs in the typical county",
+    x = "Year", y = "Level (2009 = 100)", color = NULL,
+    caption = "Source: U.S. Census Bureau, American Community Survey 5-year estimates"
+  )
+
+rent_ahead_2019 <- cost_trend$rent[cost_trend$year == 2019] - cost_trend$income[cost_trend$year == 2019]
+```
+
+```{r}
+#| label: rent-gap-box
+#| fig-height: 5
+
+change |>
+  filter(!is.na(rent_gap)) |>
+  ggplot(aes(x = growth_class, y = rent_gap)) +
+  geom_boxplot(fill = "#cfe0f3", outlier.alpha = 0.3) +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  # Zoom in without dropping any data from the boxplots
+  coord_cartesian(ylim = c(-60, 60)) +
+  labs(
+    title = "Rent growth minus income growth, 2014 to 2024",
+    subtitle = "Above the dashed line = rent grew faster than income",
+    x = "County population change, 2014 to 2024",
+    y = "Difference (percentage points)",
+    caption = "Source: U.S. Census Bureau, American Community Survey 5-year estimates"
+  )
+```
+
+From 2009 to 2019, the median rent per county rose faster than income (in 2019 rent was `r round(rent_ahead_2019)` index points ahead). After 2019, incomes grew faster and caught up. Homeowner costs rose the least. Over 2014 to 2024, rent grew faster than income in only `r percent(overall_outpaced, accuracy = 1)` of counties, so the average gap is below zero in every growth class. Counties that grew the most had the highest median rent growth, but their incomes also grew more. However, we should also remember that owning a home is becoming a less attractive investment, both due to the costs of buying one in the first place and simple practicality reasons as young adults are having fewer kids, so while rent going up may be due to higher demand, the fact that it's getting higher than the household income while also becoming an increasingly common reality is concerning.
+
+### Q3: How much does the sex ratio vary?
+
+```{r}
+#| label: male-hist
+#| fig-height: 4.5
+
+census_2024_only <- census |> filter(year == 2024)
+
+ggplot(census_2024_only, aes(x = prop_male)) +
+  geom_histogram(binwidth = 0.005, fill = "#0072B2", color = "white") +
+  geom_vline(xintercept = 0.5, linetype = "dashed") +
+  scale_x_continuous(labels = label_percent(), breaks = seq(0.40, 0.70, by = 0.05)) +
+  # Bars start at zero with a little room above the tallest bar
+  scale_y_continuous(expand = expansion(mult = c(0, 0.1))) +
+  # Zoom in on where most counties are; the extremes are listed in the table below
+  coord_cartesian(xlim = c(0.42, 0.68)) +
+  labs(
+    title = "Sex ratio by county",
+    x = "Proportion of male residents (%)", y = "Number of counties",
+    caption = "Source: U.S. Census Bureau, American Community Survey 5-year estimates"
+  )
+
+n_male_heavy <- sum(census_2024_only$prop_male >= 0.55, na.rm = TRUE)
+```
+
+```{r}
+#| label: tbl-male
+#| tbl-cap: "The 10 counties with the highest proportions of male residents, 2024"
+
+census_2024_only |>
+  slice_max(prop_male, n = 10) |>
+  transmute(
+    County       = county_state,
+    Population   = comma(population),
+    `Prop males` = percent(prop_male, accuracy = 0.1)
+  ) |>
+  flextable() |>
+  theme_vanilla() |>
+  autofit()
+```
+
+Most counties are within a few points of having a 50/50 sex ratio. Only `r n_male_heavy` counties are at least 55% male, and the most extreme ones in the table are small counties. In small counties, a single large institution such as a prison or military base can noticeably change the sex ratio. Crowley, West Feliciana, Issaquena, Garza, and De Baca counties are all known for their jails; Chattahoochee County houses Fort Moore; Loving, Kalawao, and Issaquena counties are all known for their small size, with Crowley being the least populous and Kalawao having the smallest area; Forest County mostly consists of the Allegheny National Forest; and Aleutians West Census Area is an archipelago off the coast of Alaska that's mostly known for fishing and food processing.
+
+
+### Q4: Population change and presidential voting
+
+```{r}
+#| label: vote-join
+
+# Put the 2012 and 2024 margins side by side, then join to the change table
+margin_2012 <- elections |> filter(year == 2012) |> select(geoid, margin_2012 = r_margin)
+margin_2024 <- elections |> filter(year == 2024) |> select(geoid, margin_2024 = r_margin)
+
+vote_change <- change |>
+  inner_join(margin_2012, by = "geoid") |>
+  inner_join(margin_2024, by = "geoid") |>
+  mutate(
+    # Positive shift = moved toward the Republican candidate (in points)
+    margin_shift = 100 * (margin_2024 - margin_2012),
+    winner_2024  = if_else(margin_2024 > 0, "Republican", "Democrat")
+  )
+
+# Counties in the change table without matching election results
+n_unmatched <- change |>
+  anti_join(vote_change, by = "geoid") |>
+  nrow()
+```
+
+`r comma(nrow(vote_change))` counties have both elections. `r n_unmatched` counties could not be matched: these consist of Alaska's boroughs (Alaska reports votes by legislative district, not by county) and Kalawao County, Hawai'i, which is considered part of Maui County.
+
+```{r}
+#| label: vote-scatter
+#| fig-height: 5.5
+
+ggplot(vote_change, aes(x = pop_change, y = margin_shift)) +
+  geom_point(aes(color = winner_2024), alpha = 0.4, size = 1.3) +
+  geom_smooth(method = "lm", se = FALSE, color = "black") +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  geom_vline(xintercept = 0, linetype = "dashed") +
+  scale_color_manual(values = c("Democrat" = "#2166ac", "Republican" = "#b2182b")) +
+  scale_x_continuous(labels = label_percent()) +
+  labs(
+    title = "Presidential election results vs population change by county",
+    x = "Population change, 2014 to 2024 (%)",
+    y = "Shift in R margin, 2012 to 2024 (points)",
+    color = "2024 winner",
+    caption = "Source: MIT Election Data and Science Lab; U.S. Census Bureau, American Community Survey"
+  )
+
+obs_cor <- cor(vote_change$pop_change, vote_change$margin_shift)
+share_shift_r <- mean(vote_change$margin_shift > 0)
+```
+
+```{r}
+#| label: winner-bar
+#| fig-height: 4.5
+
+ggplot(vote_change, aes(y = growth_class, fill = winner_2024)) +
+  geom_bar(position = "fill", color = "black") +
+  scale_fill_manual(values = c("Democrat" = "#2166ac", "Republican" = "#b2182b")) +
+  scale_x_continuous(labels = label_percent(), expand = expansion(mult = c(0, 0.02))) +
+  labs(
+    title = "Share of counties won by each party in 2024",
+    x = "Share of counties (%)",
+    y = "Population change, 2014 to 2024",
+    fill = "2024 winner",
+    caption = "Source: MIT Election Data and Science Lab; U.S. Census Bureau, American Community Survey"
+  )
+```
+
+`r percent(share_shift_r, accuracy = 1)` of counties moved toward the Republican candidate between 2012 and 2024. The scatter plot shows that counties that lost population tended to shift further toward a Republican. Counties that grew by 5% or more were the most likely to vote Democratic in 2024, although the Republican candidate still won most counties in every group. We can take a guess that people who are more likely to vote Democratic are moving away from rural areas and towards bigger cities and metro areas, though we can't be certain, especially knowing that the Democratic candidate (Barack Obama) won in 2012 and the Republican candidate (Donald Trump) won in 2024 for a variety of reasons.
+
+# Permutation Test
+
+Is the average shift toward a Republican vote larger in shrinking counties than in growing counties?
+
+* $H_0$: $\mu_{\text{shrinking}} = \mu_{\text{growing}}$ (the average shift is the same in both groups)
+* $H_A$: $\mu_{\text{shrinking}} > \mu_{\text{growing}}$ (shrinking counties shifted more toward Republicans on average)
+
+We use a significance level of 5%. The test statistic is the two-sample t statistic.
+
+```{r}
+#| label: tbl-perm-groups
+#| tbl-cap: "Shift toward Republicans (points), 2012 to 2024, by population trend"
+
+vote_change |>
+  group_by(`Population trend` = pop_trend) |>
+  summarize(
+    Counties     = n(),
+    Mean         = round(mean(margin_shift), 2),
+    Median       = round(median(margin_shift), 2),
+    SD           = round(sd(margin_shift), 2)
+  ) |>
+  flextable() |>
+  theme_vanilla() |>
+  autofit()
+```
+
+```{r}
+#| label: permutation-test
+
+# Observed two-sample t statistic (Shrinking minus Growing)
+t_obs <- t.test(margin_shift ~ pop_trend, data = vote_change,
+                alternative = "greater")$statistic
+
+# Randomization test: shuffle the group labels many times
+set.seed(518)
+n_perms <- 1000
+perm_stats <- vector(length = n_perms)
+
+for (i in 1:n_perms) {
+  # Shuffle the Shrinking / Growing labels (no replacement)
+  perm_data <- vote_change |>
+    mutate(pop_trend = sample(pop_trend, replace = FALSE))
+
+  # t statistic for the shuffled data
+  perm_stats[i] <- t.test(margin_shift ~ pop_trend, data = perm_data,
+                          alternative = "greater")$statistic
+}
+
+# p-value: proportion of shuffled statistics at least as large as the observed one
+p_value <- mean(perm_stats >= t_obs)
+
+# Cutoff for statistical significance: 95th percentile of the null distribution
+cutoff <- quantile(perm_stats, probs = 0.95)
+```
+
+```{r}
+#| label: perm-hist
+#| fig-height: 4.5
+
+tibble(stat = perm_stats) |>
+  ggplot(aes(x = stat)) +
+  geom_histogram(bins = 30, fill = "gray70", color = "white") +
+  # Observed test statistic
+  geom_vline(xintercept = t_obs, color = "dodgerblue", linetype = "dotted", linewidth = 1.2) +
+  # Cutoff for statistical significance
+  geom_vline(xintercept = cutoff, color = "firebrick", linewidth = 1) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.1))) +
+  labs(
+    title = "Randomization null distribution",
+    subtitle = "Blue dotted line = observed statistic; red line = 5% significance cutoff",
+    x = "Test statistic", y = "Frequency",
+    caption = "Source: 1,000 permutations of the MIT Election Data and Science Lab and U.S. Census Bureau data"
+  )
+```
+
+The observed t statistic is `r round(t_obs, 2)`, while the 95th percentile of the null distribution is only `r round(cutoff, 2)`. `r if (p_value == 0) str_c("None of the ", comma(n_perms), " shuffled statistics were as large as the observed one, so the estimated p-value is 0. (A permutation p-value of exactly 0 is possible; it means the true p-value is very small, less than about 1 in ", comma(n_perms), ".)") else str_c("The p-value is ", round(p_value, 3), ".")`
+
+Since the p-value is less than 0.05, we reject $H_0$.
+
+ We have sufficient evidence at the 5% significance level that, on average, U.S. counties that lost population between 2014 and 2024 shifted more toward the Republican presidential candidate between 2012 and 2024 than counties that gained population.
+
+# Conclusions
+
+1. **Growth was uneven.** About `r percent(share_shrank, accuracy = 1)` of counties decreased in population from 2014 to 2024, even though most states grew overall.
+2. **Rents outpaced incomes earlier in the decade, then incomes caught up.** From 2014 to 2024, rent grew faster than income in only `r percent(overall_outpaced, accuracy = 1)` of counties. Fast-growing counties had the largest rent increases, but also larger income gains.
+3. **Most counties are close to a 50/50 sex ratio.** The few extreme counties are small.
+4. **There is a correlation between population change and election results.** Counties that shrank shifted more toward the Republican candidate (r = `r round(obs_cor, 2)`), and the permutation test shows this difference is statistically significant.
+
+**Disclaimers:** These are county-level, observational data, so the results describe places, not individual people, and all numbers show correlations, not causation, and as we are not political scientists, we may not be the most qualified to guess at the causes. ACS estimates for small counties are less precise. County averages are not weighted by population. Connecticut is left out because its county units changed, and Alaska is left out of the voting analysis. Dollar values are not adjusted for inflation.
+
+# Group member contributions
+
+| Group member | Contributions |
+|---|---|
+| Martin Sure Ondiwa | Data cleaning with stringr, joining the census, state, and election tables, maps (sf, tigris, leaflet) |
+| Lydia Castilhos |Prose writing/proofreading, conclusions, color adjustments, code cleaning of bubble map|
+
+# References
+
+- U.S. Census Bureau. *American Community Survey 5-Year Estimates* (via the `tidycensus` R package; course data).
+- U.S. Census Bureau. *Cartographic Boundary Files (2024)* (via the `tigris` R package).
+- MIT Election Data and Science Lab (2018). *County Presidential Election Returns 2000–2024.* Harvard Dataverse. <https://doi.org/10.7910/DVN/VOQCHQ>
+- DiLernia, A. *STA 418/518 course materials and data.* <https://github.com/dilernia/STA418-518>
