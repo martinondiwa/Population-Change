@@ -9,7 +9,7 @@ format:
     embed-resources: true
     nav-buttons:
       - icon: github
-        href: https://github.com/martinondiwa
+        href: https://github.com/martinondiwa/Population-Change
 execute:
   echo: false
   warning: false
